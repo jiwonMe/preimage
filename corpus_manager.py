@@ -513,6 +513,12 @@ class CorpusManager:
             )
             store.load()
             books = sorted({it["doc_id"] for it in items_meta})
+            if len(books) < c.min_books_for_ibf:
+                self._log(
+                    f"[DB] 교재가 {len(books)}권(< {c.min_books_for_ibf})이라 보편 유형 필터는 중립값으로 동작합니다. "
+                    f"보편 유형 판정을 원하면 교재를 {c.min_books_for_ibf}권 이상 올려 주세요.",
+                    "warn",
+                )
             return len(items_meta), len(books), books
 
         try:
