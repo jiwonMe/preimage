@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets
+.env
+
+# Local artifacts
+.DS_Store
+local_index/
+output/
+pdfs/
+.vercel-deploy/
+.vercel/
+node_modules/
