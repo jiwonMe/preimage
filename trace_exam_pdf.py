@@ -21,6 +21,7 @@ import numpy as np
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
+import corpus_manager as corpus_mod
 import exam_dna_studio as dna_studio
 import ir3_matcher as matcher
 import pdf_to_3layer_ir as ir_pipe
@@ -1429,6 +1430,10 @@ async def run_exam_trace(args: argparse.Namespace) -> None:
     job_lock = threading.Lock()
 
     def _on_upload(pdf_path: Path, opts: dict[str, Any]) -> None:
+        current_store = ctx.store
+        n_items_now = len(getattr(current_store, "meta", {}).get("items", []) or [])
+        if n_items_now == 0:
+            raise RuntimeError("교재 DB가 비어 있습니다. 먼저 부교재 PDF를 업로드해 교재 DB를 구성하세요.")
         if not job_lock.acquire(blocking=False):
             raise RuntimeError("이미 다른 시험지를 분석 중입니다.")
 
@@ -1472,7 +1477,6 @@ async def run_exam_trace(args: argparse.Namespace) -> None:
     def _on_generate_study(opts: dict[str, Any]) -> None:
         if not job_lock.acquire(blocking=False):
             raise RuntimeError("이미 다른 작업이 진행 중입니다.")
-
         snap_now = monitor.get_snapshot_dict()
         if not (snap_now.get("items") or []):
             job_lock.release()
@@ -1560,6 +1564,72 @@ async def run_exam_trace(args: argparse.Namespace) -> None:
 
         threading.Thread(target=_study_worker, name="exam-study-job", daemon=True).start()
 
+    # ------------------------------------------------------------------
+    # Textbook corpus (DB) manager: 업로드 -> OCR/IR -> 임베딩/index 재구성
+    # ------------------------------------------------------------------
+    corpus_cfg = corpus_mod.build_corpus_config(
+        corpus_dir=out_dir / "corpus",
+        index_dir=index_dir if args.backend == "local" else index_dir,
+        upload_dir=out_dir / "uploads",
+        ocr_model=ocr_model,
+        solve_model=solve_model,
+        ir_model=ir_model,
+        embed_model=embed_model,
+        concurrency=concurrency,
+        dpi=dpi,
+        auto_solve=auto_solve,
+        use_json_object=use_json_object,
+        api_key=args.api_key,
+        base_url=args.base_url,
+    )
+
+    def _on_corpus_state(
+        status: str,
+        phase: str,
+        message: str = "",
+        completed: int = 0,
+        total: int = 0,
+        error: Optional[str] = None,
+    ) -> None:
+        monitor.set_corpus_state(status, phase, message, completed, total, error)
+
+    def _on_corpus_book(book: dict[str, Any]) -> None:
+        monitor.update_corpus_book(book)
+
+    def _on_corpus_index_ready(store: Any, index_info: dict[str, Any]) -> None:
+        ctx.store = store if store is not None else matcher.LocalVectorStore(index_dir)
+        monitor.apply_index_info(index_info)
+        if store is not None:
+            print(f"[DB] 인덱스 재로드 완료 · 교재 {index_info.get('n_books')}권 {index_info.get('n_items')}문항")
+
+    corpus_manager = corpus_mod.CorpusManager(
+        corpus_cfg,
+        on_state=_on_corpus_state,
+        on_book=_on_corpus_book,
+        on_index_ready=_on_corpus_index_ready,
+        on_log=lambda msg, level="info": monitor.log(msg, level=level, phase="system"),
+    )
+    monitor.set_corpus_books(corpus_manager.books())
+    if args.backend == "local":
+        corpus_summary = corpus_manager.summary()
+        index_item_count = len(getattr(ctx.store, "meta", {}).get("items", []) or [])
+        if corpus_summary["n_items"] > 0 and index_item_count == 0:
+            print("[DB] 기존 교재 IR이 감지되어 인덱스 재구성을 시작합니다...", file=sys.stderr)
+            corpus_manager.rebuild()
+
+    def _on_corpus_upload(pdf_path: Path, _opts: dict[str, Any]) -> None:
+        if monitor.is_running:
+            raise RuntimeError("시험지 분석 중에는 교재 DB를 변경할 수 없습니다.")
+        corpus_manager.enqueue(pdf_path)
+
+    def _on_corpus_reset() -> None:
+        if monitor.is_running:
+            raise RuntimeError("시험지 분석 중에는 초기화할 수 없습니다.")
+        if corpus_manager.is_busy():
+            raise RuntimeError("교재 인덱싱 중에는 초기화할 수 없습니다.")
+        corpus_manager.reset()
+        monitor.set_corpus_books([])
+
     web_server = None
     web_url: Optional[str] = None
     if web_enabled:
@@ -1571,6 +1641,8 @@ async def run_exam_trace(args: argparse.Namespace) -> None:
             on_upload=_on_upload,
             on_load_history=_on_load_history,
             on_generate_study=_on_generate_study,
+            on_corpus_upload=_on_corpus_upload,
+            on_corpus_reset=_on_corpus_reset,
         )
         web_url = web_server.start(open_browser=open_browser)
         print(f"[Web UI] 시험지 출처 분석기: {web_url}")

@@ -120,6 +120,18 @@ class ExamTracerMonitor:
             "study_set": None,
             "study_status": "idle",  # idle | generating | ready | error
             "study_progress": {"completed": 0, "total": 0, "message": "", "error": None},
+            "corpus": {
+                "status": "idle",  # idle | indexing | ready | error
+                "phase": "done",  # ocr | solve | ir3 | embed | ibf | store | done
+                "message": "",
+                "completed": 0,
+                "total": 0,
+                "error": None,
+                "books": [],
+                "n_books": 0,
+                "n_items": 0,
+                "enabled": False,
+            },
             "logs": [],
         }
 
@@ -140,6 +152,74 @@ class ExamTracerMonitor:
                 "books": books,
                 "upload_enabled": upload_enabled,
             }
+            self._state["corpus"]["enabled"] = upload_enabled
+            self._state["corpus"]["n_books"] = n_books
+            self._state["corpus"]["n_items"] = n_items
+            if n_items > 0 and self._state["corpus"]["status"] == "idle":
+                self._state["corpus"]["status"] = "ready"
+                self._state["corpus"]["message"] = f"교재 DB · {n_books}권 {n_items:,}문항"
+            self._bump_locked()
+
+    # ------------------------------------------------------------------
+    # Textbook corpus (DB) state
+    # ------------------------------------------------------------------
+
+    def set_corpus_enabled(self, enabled: bool) -> None:
+        with self._cond:
+            self._state["corpus"]["enabled"] = enabled
+            self._bump_locked()
+
+    def set_corpus_books(self, books: list[dict[str, Any]]) -> None:
+        with self._cond:
+            self._state["corpus"]["books"] = books
+            self._bump_locked()
+
+    def update_corpus_book(self, book: dict[str, Any]) -> None:
+        with self._cond:
+            books = list(self._state["corpus"].get("books") or [])
+            for i, b in enumerate(books):
+                if b.get("stem") == book.get("stem"):
+                    books[i] = book
+                    break
+            else:
+                books.append(book)
+            self._state["corpus"]["books"] = books
+            if book.get("status") == "processing":
+                self._state["corpus"]["status"] = "indexing"
+            self._bump_locked()
+
+    def set_corpus_state(
+        self,
+        status: str,
+        phase: str,
+        message: str = "",
+        completed: int = 0,
+        total: int = 0,
+        error: Optional[str] = None,
+    ) -> None:
+        with self._cond:
+            c = self._state["corpus"]
+            c["status"] = status
+            c["phase"] = phase
+            c["message"] = message
+            c["completed"] = int(completed)
+            c["total"] = int(total)
+            c["error"] = error
+            self._bump_locked()
+
+    def apply_index_info(self, index_info: dict[str, Any]) -> None:
+        with self._cond:
+            self._index_info.update(
+                {
+                    "backend": index_info.get("backend", self._index_info.get("backend", "local")),
+                    "n_books": int(index_info.get("n_books", 0)),
+                    "n_items": int(index_info.get("n_items", 0)),
+                    "books": list(index_info.get("books") or []),
+                }
+            )
+            c = self._state["corpus"]
+            c["n_books"] = int(index_info.get("n_books", 0))
+            c["n_items"] = int(index_info.get("n_items", 0))
             self._bump_locked()
 
     def set_history(self, history: list[dict[str, Any]]) -> None:
@@ -324,6 +404,7 @@ class ExamTracerMonitor:
             "study_set": self._state["study_set"],
             "study_status": self._state["study_status"],
             "study_progress": self._state["study_progress"],
+            "corpus": self._state["corpus"],
             "logs": self._state["logs"],
         }
 
@@ -639,6 +720,8 @@ class ExamTracerWebServer:
         on_upload: Optional[Callable[[Path, dict[str, Any]], None]] = None,
         on_load_history: Optional[Callable[[str], None]] = None,
         on_generate_study: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_corpus_upload: Optional[Callable[[Path, dict[str, Any]], None]] = None,
+        on_corpus_reset: Optional[Callable[[], None]] = None,
     ) -> None:
         self.monitor = monitor
         self.host = host
@@ -648,6 +731,8 @@ class ExamTracerWebServer:
         self.on_upload = on_upload
         self.on_load_history = on_load_history
         self.on_generate_study = on_generate_study
+        self.on_corpus_upload = on_corpus_upload
+        self.on_corpus_reset = on_corpus_reset
         self._server: Optional[_QuietThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -657,6 +742,8 @@ class ExamTracerWebServer:
         on_upload = self.on_upload
         on_load_history = self.on_load_history
         on_generate_study = self.on_generate_study
+        on_corpus_upload = self.on_corpus_upload
+        on_corpus_reset = self.on_corpus_reset
         max_bytes = self.MAX_UPLOAD_BYTES
 
         class Handler(BaseHTTPRequestHandler):
@@ -693,6 +780,11 @@ class ExamTracerWebServer:
 
                 if path in ("/study", "/study/"):
                     html = _inject_initial_page(TRACER_DASHBOARD_HTML, default_page="study")
+                    self._send_bytes(html.encode("utf-8"), "text/html; charset=utf-8")
+                    return
+
+                if path in ("/corpus", "/corpus/"):
+                    html = _inject_initial_page(TRACER_DASHBOARD_HTML, default_page="corpus")
                     self._send_bytes(html.encode("utf-8"), "text/html; charset=utf-8")
                     return
 
@@ -813,27 +905,90 @@ class ExamTracerWebServer:
                         self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                     return
 
-                if path == "/api/study/generate":
-                    if on_generate_study is None:
-                        self._send_json({"error": "변형 문제 생성 기능이 비활성화되어 있습니다."}, status=HTTPStatus.BAD_REQUEST)
-                        return
-                    if monitor.is_running or monitor.is_study_generating:
-                        self._send_json(
-                            {"error": "현재 다른 작업이 진행 중입니다. 잠시 후 다시 시도해 주세요."},
-                            status=HTTPStatus.CONFLICT,
-                        )
-                        return
+                if path in ("/api/corpus/upload", "/api/corpus/reset", "/api/study/generate"):
                     try:
                         length = int(self.headers.get("Content-Length", "0"))
                         raw = self.rfile.read(length) if length > 0 else b"{}"
-                        body = json.loads(raw.decode("utf-8"))
-                        on_generate_study(body if isinstance(body, dict) else {})
-                        self._send_json({"ok": True}, status=HTTPStatus.ACCEPTED)
-                    except Exception as exc:
-                        self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                    return
+                        body = json.loads(raw.decode("utf-8")) if raw else {}
+                    except Exception:
+                        body = {}
 
-                self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
+                    if path == "/api/corpus/upload":
+                        if on_corpus_upload is None or upload_dir is None:
+                            self._send_json({"error": "교재 업로드가 비활성화되어 있습니다."}, status=HTTPStatus.BAD_REQUEST)
+                            return
+                        if monitor.is_running:
+                            self._send_json(
+                                {"error": "시험지 분석 중에는 교재 DB를 변경할 수 없습니다."},
+                                status=HTTPStatus.CONFLICT,
+                            )
+                            return
+                        if length <= 0:
+                            self._send_json({"error": "업로드된 파일이 비어 있습니다."}, status=HTTPStatus.BAD_REQUEST)
+                            return
+                        if length > max_bytes:
+                            self._send_json({"error": "파일 크기가 너무 큽니다 (최대 250MB)."}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                            return
+
+                        filename = _sanitize_upload_filename(self.headers.get("X-File-Name", "textbook.pdf"))
+                        corpus_upload_dir = upload_dir / "corpus"
+                        corpus_upload_dir.mkdir(parents=True, exist_ok=True)
+                        dest = corpus_upload_dir / filename
+
+                        header_buf = b""
+                        with dest.open("wb") as f:
+                            f.write(raw)
+                            header_buf = raw[:8]
+
+                        if not header_buf.startswith(b"%PDF"):
+                            try:
+                                dest.unlink()
+                            except OSError:
+                                pass
+                            self._send_json({"error": "유효한 PDF 파일이 아닙니다."}, status=HTTPStatus.BAD_REQUEST)
+                            return
+
+                        try:
+                            on_corpus_upload(dest, {})
+                        except Exception as exc:
+                            self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                            return
+                        self._send_json({"ok": True, "filename": filename}, status=HTTPStatus.ACCEPTED)
+                        return
+
+                    if path == "/api/corpus/reset":
+                        if on_corpus_reset is None:
+                            self._send_json({"error": "교재 DB 초기화가 비활성화되어 있습니다."}, status=HTTPStatus.BAD_REQUEST)
+                            return
+                        if monitor.is_running:
+                            self._send_json({"error": "시험지 분석 중에는 초기화할 수 없습니다."}, status=HTTPStatus.CONFLICT)
+                            return
+                        try:
+                            on_corpus_reset()
+                        except Exception as exc:
+                            self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                            return
+                        self._send_json({"ok": True}, status=HTTPStatus.OK)
+                        return
+
+                    if path == "/api/study/generate":
+                        if on_generate_study is None:
+                            self._send_json({"error": "변형 문제 생성 기능이 비활성화되어 있습니다."}, status=HTTPStatus.BAD_REQUEST)
+                            return
+                        if monitor.is_running or monitor.is_study_generating:
+                            self._send_json(
+                                {"error": "현재 다른 작업이 진행 중입니다. 잠시 후 다시 시도해 주세요."},
+                                status=HTTPStatus.CONFLICT,
+                            )
+                            return
+                        try:
+                            on_generate_study(body if isinstance(body, dict) else {})
+                            self._send_json({"ok": True}, status=HTTPStatus.ACCEPTED)
+                        except Exception as exc:
+                            self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                        return
+
+                    self._send_json({"error": "not found"}, status=HTTPStatus.NOT_FOUND)
 
         server = self._bind_server(Handler)
         self._server = server
@@ -883,6 +1038,8 @@ def create_tracer_web_server(
     on_upload: Optional[Callable[[Path, dict[str, Any]], None]] = None,
     on_load_history: Optional[Callable[[str], None]] = None,
     on_generate_study: Optional[Callable[[dict[str, Any]], None]] = None,
+    on_corpus_upload: Optional[Callable[[Path, dict[str, Any]], None]] = None,
+    on_corpus_reset: Optional[Callable[[], None]] = None,
 ) -> ExamTracerWebServer:
     return ExamTracerWebServer(
         monitor=monitor,
@@ -892,6 +1049,8 @@ def create_tracer_web_server(
         on_upload=on_upload,
         on_load_history=on_load_history,
         on_generate_study=on_generate_study,
+        on_corpus_upload=on_corpus_upload,
+        on_corpus_reset=on_corpus_reset,
     )
 
 
@@ -1910,6 +2069,155 @@ TRACER_DASHBOARD_HTML = r"""<!DOCTYPE html>
     color: var(--ink-2);
   }
 
+  .corpus-card {
+    width: 100%;
+    text-align: left;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .corpus-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .corpus-title-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .step-num {
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
+    background: var(--ink);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+  .corpus-title {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .corpus-count {
+    font-size: 12px;
+    color: var(--ink-3);
+    font-variant-numeric: tabular-nums;
+  }
+  .corpus-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 650;
+    border: 1px solid var(--border);
+    background: var(--surface-muted);
+    color: var(--ink-2);
+  }
+  .corpus-status-pill.ready { background: var(--orange-soft); border-color: var(--orange-border); color: var(--orange-ink); }
+  .corpus-status-pill.indexing { background: var(--amber-soft); border-color: var(--amber-border); color: var(--amber-ink); }
+  .corpus-status-pill.error { background: var(--danger-soft); border-color: var(--danger-border); color: var(--danger); }
+  .corpus-desc {
+    margin: 0;
+    font-size: 13px;
+    color: var(--ink-2);
+    line-height: 1.6;
+  }
+  .corpus-drop {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 16px;
+    border-radius: var(--radius);
+    border: 1.5px dashed var(--border-strong);
+    background: var(--bg-subtle);
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .corpus-drop:hover, .corpus-drop.dragover {
+    border-color: var(--orange);
+    background: var(--orange-soft);
+  }
+  .corpus-drop-icon {
+    width: 38px;
+    height: 38px;
+    border-radius: 11px;
+    background: var(--orange-soft);
+    border: 1px solid var(--orange-border);
+    color: var(--orange);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+  .corpus-drop-title { font-size: 13.5px; font-weight: 650; }
+  .corpus-drop-desc { font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
+  .corpus-drop .btn { margin-left: auto; }
+
+  .corpus-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 14px;
+    border-radius: var(--radius);
+    background: var(--amber-soft);
+    border: 1px solid var(--amber-border);
+  }
+  .corpus-progress-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink);
+    flex-wrap: wrap;
+  }
+  .corpus-progress-meta { margin-left: auto; color: var(--ink-3); font-variant-numeric: tabular-nums; font-weight: 500; }
+  .corpus-progress .bar-fill { background: var(--amber-ink); }
+
+  .corpus-books {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .corpus-book-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--bg-subtle);
+    font-size: 12.5px;
+  }
+  .corpus-book-name {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+    min-width: 0;
+  }
+  .corpus-book-meta { color: var(--ink-3); font-variant-numeric: tabular-nums; flex: none; }
+  .corpus-actions { display: flex; justify-content: flex-end; }
+  .exam-step.disabled #dropzone { opacity: 0.55; cursor: not-allowed; }
+  .exam-step.disabled #dropzone:hover { border-color: var(--border-strong); background: var(--surface); box-shadow: none; }
+
   .empty-state {
     background: var(--surface);
     border: 1px solid var(--border);
@@ -1956,6 +2264,7 @@ TRACER_DASHBOARD_HTML = r"""<!DOCTYPE html>
         <button id="tabItems" class="nav-tab active" type="button" data-page="items">문항별 출처</button>
         <button id="tabReport" class="nav-tab" type="button" data-page="report">총평 리포트</button>
         <button id="tabStudy" class="nav-tab" type="button" data-page="study">예상 변형 학습</button>
+        <button id="tabCorpus" class="nav-tab" type="button" data-page="corpus">교재 DB</button>
       </nav>
     </div>
 
@@ -1974,6 +2283,7 @@ TRACER_DASHBOARD_HTML = r"""<!DOCTYPE html>
 </header>
 
 <input id="fileInput" type="file" accept="application/pdf,.pdf" hidden />
+<input id="corpusFileInput" type="file" accept="application/pdf,.pdf" multiple hidden />
 
 <main class="page">
   <div id="errorBanner" class="error-banner">
@@ -1981,38 +2291,89 @@ TRACER_DASHBOARD_HTML = r"""<!DOCTYPE html>
     <button id="dismissErrorBtn" class="btn" type="button" style="height:28px;font-size:12px;">닫기</button>
   </div>
 
-  <!-- Upload Hero -->
+  <!-- Upload Hero (Step 1: textbook DB, Step 2: exam paper) -->
   <section id="uploadSection" class="upload-wrap" style="display:none;">
     <div>
-      <h1 class="upload-hero-title">시험지 PDF 한 번에 올려서<br /><span>출처 분석과 총평 리포트</span>까지</h1>
-      <p class="upload-hero-sub">PDF를 드래그 앤 드롭하면 문항별 출처 대조, 수치 시각화, 시험지 전체 총평을 자동으로 완성합니다.</p>
+      <h1 class="upload-hero-title">부교재로 <span>DB를 만들고</span>, 시험지로<br /><span>출처 일치율</span>을 확인하세요</h1>
+      <p class="upload-hero-sub">① 부교재 PDF를 올려 교재 DB를 구성한 뒤 ② 시험지를 올리면 문항별 출처 대조와 총평 리포트가 자동으로 완성됩니다.</p>
     </div>
 
-    <div id="dropzone" class="dropzone" role="button" tabindex="0" aria-label="시험지 PDF 업로드">
-      <div class="drop-icon">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><path d="M12 18v-6"/><path d="m9 15 3-3 3 3"/></svg>
+    <!-- STEP 1: Textbook corpus -->
+    <div class="corpus-card">
+      <div class="corpus-head">
+        <div class="corpus-title-wrap">
+          <span class="step-num">1</span>
+          <span class="corpus-title">교재 DB 구성</span>
+          <span id="corpusStatusPill" class="corpus-status-pill idle">비어 있음</span>
+        </div>
+        <span id="corpusCountText" class="corpus-count"></span>
       </div>
-      <div class="drop-title">시험지 PDF를 여기에 끌어다 놓거나 클릭하세요</div>
-      <div class="drop-desc">학교 내신 시험지 · 모의고사 PDF 지원 (최대 250MB)</div>
-      <button id="pickFileBtn" class="btn btn-primary" type="button" style="margin-top:4px;">PDF 파일 선택</button>
+      <p class="corpus-desc">부교재 PDF를 끌어다 놓으면 OCR → 해설 생성 → 구조 분석 → 임베딩까지 자동으로 인덱싱합니다. 여러 권을 한 번에 올릴 수 있습니다.</p>
+
+      <div id="corpusDropzone" class="corpus-drop" role="button" tabindex="0" aria-label="부교재 PDF 업로드">
+        <div class="corpus-drop-icon">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+        </div>
+        <div>
+          <div class="corpus-drop-title">부교재 PDF를 여기에 놓기 (여러 권 동시 가능)</div>
+          <div class="corpus-drop-desc">예: 마플 교과서, 개념원리, 쎈, 부교재 프린트</div>
+        </div>
+        <button id="pickCorpusBtn" class="btn" type="button">교재 PDF 선택</button>
+      </div>
+
+      <div id="corpusProgress" class="corpus-progress" style="display:none;">
+        <div class="corpus-progress-head">
+          <span class="spinner"></span>
+          <span id="corpusProgressText">교재를 인덱싱하고 있어요...</span>
+          <span id="corpusProgressMeta" class="corpus-progress-meta"></span>
+        </div>
+        <div class="bar-track"><div id="corpusProgressFill" class="bar-fill" style="width:6%;"></div></div>
+        <div id="corpusProgressSteps" class="step-crumbs"></div>
+      </div>
+
+      <div id="corpusBooks" class="corpus-books"></div>
+
+      <div class="corpus-actions">
+        <button id="resetCorpusBtn" class="btn" type="button" style="height:30px;font-size:12px;">DB 초기화</button>
+      </div>
     </div>
 
-    <div class="upload-options">
-      <label class="opt-check">
-        <input id="optWithDiff" type="checkbox" checked />
-        <span>변형 포인트 분석 포함</span>
-      </label>
-      <label class="opt-check">
-        <input id="optResume" type="checkbox" checked />
-        <span>이전 캐시 이어쓰기</span>
-      </label>
-      <label class="opt-check">
-        <span>페이지 범위</span>
-        <input id="optPages" class="opt-input" type="text" placeholder="전체 (예: 1-4)" />
-      </label>
-    </div>
+    <!-- STEP 2: Exam paper -->
+    <div id="examStepCard" class="corpus-card exam-step">
+      <div class="corpus-head">
+        <div class="corpus-title-wrap">
+          <span class="step-num">2</span>
+          <span class="corpus-title">시험지 분석</span>
+          <span id="examStepPill" class="corpus-status-pill idle">DB 필요</span>
+        </div>
+      </div>
 
-    <div id="indexedBooksNote" class="indexed-books-note"></div>
+      <div id="dropzone" class="dropzone" role="button" tabindex="0" aria-label="시험지 PDF 업로드">
+        <div class="drop-icon">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><path d="M12 18v-6"/><path d="m9 15 3-3 3 3"/></svg>
+        </div>
+        <div id="examDropTitle" class="drop-title">시험지 PDF를 여기에 끌어다 놓거나 클릭하세요</div>
+        <div id="examDropDesc" class="drop-desc">학교 내신 시험지 · 모의고사 PDF 지원 (최대 250MB)</div>
+        <button id="pickFileBtn" class="btn btn-primary" type="button" style="margin-top:4px;">PDF 파일 선택</button>
+      </div>
+
+      <div class="upload-options">
+        <label class="opt-check">
+          <input id="optWithDiff" type="checkbox" checked />
+          <span>변형 포인트 분석 포함</span>
+        </label>
+        <label class="opt-check">
+          <input id="optResume" type="checkbox" checked />
+          <span>이전 캐시 이어쓰기</span>
+        </label>
+        <label class="opt-check">
+          <span>페이지 범위</span>
+          <input id="optPages" class="opt-input" type="text" placeholder="전체 (예: 1-4)" />
+        </label>
+      </div>
+
+      <div id="indexedBooksNote" class="indexed-books-note"></div>
+    </div>
   </section>
 
   <!-- Live Progress (Only visible while running) -->
@@ -2298,6 +2659,7 @@ TRACER_DASHBOARD_HTML = r"""<!DOCTYPE html>
   function _detectInitialPage() {
     if (window.__DEFAULT_PAGE__ === "study" || location.pathname === "/study" || location.hash === "#/study") return "study";
     if (window.__DEFAULT_PAGE__ === "report" || location.pathname === "/report" || location.hash === "#/report") return "report";
+    if (window.__DEFAULT_PAGE__ === "corpus" || location.pathname === "/corpus" || location.hash === "#/corpus") return "corpus";
     return "items";
   }
   let currentPage = _detectInitialPage();
@@ -2371,10 +2733,10 @@ TRACER_DASHBOARD_HTML = r"""<!DOCTYPE html>
   }
 
   function navigatePage(nextPage, pushUrl = true) {
-    currentPage = (nextPage === "report" || nextPage === "study") ? nextPage : "items";
+    currentPage = (nextPage === "report" || nextPage === "study" || nextPage === "corpus") ? nextPage : "items";
     showUploadModal = false;
     if (pushUrl && !window.__INITIAL_STATE__) {
-      const targetPath = currentPage === "report" ? "/report" : (currentPage === "study" ? "/study" : "/");
+      const targetPath = currentPage === "report" ? "/report" : (currentPage === "study" ? "/study" : (currentPage === "corpus" ? "/corpus" : "/"));
       if (location.pathname !== targetPath) {
         history.pushState({ page: currentPage }, "", targetPath);
       }
@@ -2384,7 +2746,7 @@ TRACER_DASHBOARD_HTML = r"""<!DOCTYPE html>
   }
 
   window.addEventListener("popstate", () => {
-    currentPage = location.pathname === "/report" ? "report" : (location.pathname === "/study" ? "study" : "items");
+    currentPage = location.pathname === "/report" ? "report" : (location.pathname === "/study" ? "study" : (location.pathname === "/corpus" ? "corpus" : "items"));
     if (state) applyState(state);
   });
 
@@ -2462,9 +2824,16 @@ TRACER_DASHBOARD_HTML = r"""<!DOCTYPE html>
   function isUploadVisible(s) {
     if (!s) return true;
     const uploadEnabled = Boolean(s.index_info && s.index_info.upload_enabled);
+    if (currentPage === "corpus") return uploadEnabled && s.status !== "running" && s.status !== "initializing";
     if (!uploadEnabled) return false;
     if (s.status === "running" || s.status === "initializing") return false;
     return s.status === "idle" || showUploadModal;
+  }
+
+  function corpusReady(s) {
+    const corpus = (s && s.corpus) || {};
+    const nItems = Number((s && s.index_info && s.index_info.n_items) || corpus.n_items || 0);
+    return nItems > 0;
   }
 
   function computeAnalytics(s) {
@@ -2549,11 +2918,17 @@ TRACER_DASHBOARD_HTML = r"""<!DOCTYPE html>
     const cfg = s.config || {};
     const isRunning = s.status === "running" || s.status === "initializing";
     const hasResult = s.status !== "idle" && !isUploadVisible(s);
+    const uploadEnabled = Boolean(idxInfo.upload_enabled);
 
-    $("pageNavTabs").style.display = hasResult ? "inline-flex" : "none";
+    $("pageNavTabs").style.display = (hasResult || uploadEnabled) ? "inline-flex" : "none";
     $("tabItems").classList.toggle("active", currentPage === "items");
     $("tabReport").classList.toggle("active", currentPage === "report");
     $("tabStudy").classList.toggle("active", currentPage === "study");
+    const tabCorpusEl = $("tabCorpus");
+    if (tabCorpusEl) {
+      tabCorpusEl.classList.toggle("active", currentPage === "corpus");
+      tabCorpusEl.style.display = uploadEnabled ? "" : "none";
+    }
 
     if (idxInfo.n_books > 0) {
       $("corpusPill").style.display = "inline-flex";
@@ -2590,6 +2965,98 @@ TRACER_DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  const CORPUS_PHASES = [
+    { key: "ocr", label: "문항 판독" },
+    { key: "solve", label: "해설 생성" },
+    { key: "ir3", label: "구조 분석" },
+    { key: "embed", label: "임베딩" },
+    { key: "ibf", label: "IBF 계산" },
+    { key: "store", label: "인덱스 저장" },
+  ];
+
+  function renderCorpusCard(s) {
+    const corpus = s.corpus || {};
+    const status = corpus.status || "idle";
+    const ready = corpusReady(s);
+    const isIndexing = status === "indexing";
+    const nBooks = Number((s.index_info && s.index_info.n_books) || corpus.n_books || 0);
+    const nItems = Number((s.index_info && s.index_info.n_items) || corpus.n_items || 0);
+
+    const pill = $("corpusStatusPill");
+    if (pill) {
+      const cls = status === "error" ? "error" : (isIndexing ? "indexing" : (ready ? "ready" : "idle"));
+      pill.className = `corpus-status-pill ${cls}`;
+      pill.textContent = status === "error" ? "오류" : (isIndexing ? "인덱싱 중" : (ready ? "준비됨" : "비어 있음"));
+    }
+    if ($("corpusCountText")) {
+      $("corpusCountText").textContent = nBooks ? `교재 ${nBooks}권 · ${nItems.toLocaleString()}문항` : "";
+    }
+
+    // Progress bar
+    const prog = $("corpusProgress");
+    if (prog) {
+      prog.style.display = isIndexing ? "flex" : "none";
+      if (isIndexing) {
+        const total = Number(corpus.total || 0);
+        const done = Number(corpus.completed || 0);
+        const pct = total > 0 ? Math.min(96, Math.max(6, Math.round((done / total) * 100))) : 40;
+        $("corpusProgressFill").style.width = `${pct}%`;
+        $("corpusProgressText").textContent = corpus.message || "교재를 인덱싱하고 있어요...";
+        $("corpusProgressMeta").textContent = total > 0 ? `${done}/${total}` : "";
+        const phaseIdx = CORPUS_PHASES.findIndex((p) => p.key === corpus.phase);
+        $("corpusProgressSteps").innerHTML = CORPUS_PHASES.map((p, i) => {
+          const cls = i === phaseIdx ? "active" : (phaseIdx >= 0 && i < phaseIdx ? "done" : "");
+          return `<span class="crumb ${cls}"><span class="crumb-dot"></span>${esc(p.label)}</span>`;
+        }).join("");
+      }
+    }
+
+    // Books list
+    const booksEl = $("corpusBooks");
+    if (booksEl) {
+      const books = corpus.books || [];
+      if (!books.length) {
+        booksEl.innerHTML = ready
+          ? `<div class="corpus-book-row"><span class="corpus-book-name">등록된 교재 ${nBooks}권</span><span class="corpus-book-meta">${nItems.toLocaleString()}문항</span></div>`
+          : "";
+      } else {
+        booksEl.innerHTML = books.slice(0, 12).map((b) => {
+          const st = b.status === "processing" ? "인덱싱 중" : (b.status === "error" ? "실패" : `${b.n_items || 0}문항`);
+          return `
+            <div class="corpus-book-row">
+              <span class="corpus-book-name" title="${esc(b.pdf_name || b.stem)}">${esc(b.pdf_name || b.stem)}</span>
+              <span class="corpus-book-meta">${esc(st)}</span>
+            </div>
+          `;
+        }).join("") + (books.length > 12 ? `<div class="corpus-book-meta" style="padding-left:4px;">외 ${books.length - 12}권</div>` : "");
+      }
+    }
+
+    // Step 2 gating
+    const examCard = $("examStepCard");
+    if (examCard) examCard.classList.toggle("disabled", !ready || isIndexing);
+    const examPill = $("examStepPill");
+    if (examPill) {
+      examPill.className = `corpus-status-pill ${ready ? "ready" : "idle"}`;
+      examPill.textContent = ready ? "준비됨" : "DB 필요";
+    }
+    if ($("examDropTitle")) {
+      $("examDropTitle").textContent = ready
+        ? "시험지 PDF를 여기에 끌어다 놓거나 클릭하세요"
+        : "먼저 위에서 부교재 PDF로 교재 DB를 구성하세요";
+    }
+    if ($("examDropDesc")) {
+      $("examDropDesc").textContent = ready
+        ? "학교 내신 시험지 · 모의고사 PDF 지원 (최대 250MB)"
+        : "교재 DB가 준비되면 시험지를 올려 출처 일치율을 확인할 수 있습니다";
+    }
+    const pickBtn = $("pickFileBtn");
+    if (pickBtn) pickBtn.disabled = !ready || isIndexing;
+
+    const resetBtn = $("resetCorpusBtn");
+    if (resetBtn) resetBtn.disabled = isIndexing || s.status === "running";
+  }
+
   function renderUploadArea(s) {
     const visible = isUploadVisible(s);
     $("uploadSection").style.display = visible ? "flex" : "none";
@@ -2597,6 +3064,7 @@ TRACER_DASHBOARD_HTML = r"""<!DOCTYPE html>
     const books = (s.index_info && s.index_info.books) || [];
     $("indexedBooksNote").innerHTML = books.slice(0, 8).map((b) => `<span class="book-chip">${esc(b)}</span>`).join("") +
       (books.length > 8 ? `<span class="book-chip">외 ${books.length - 8}권</span>` : "");
+    renderCorpusCard(s);
   }
 
   function renderProgress(s) {
@@ -3751,6 +4219,7 @@ TRACER_DASHBOARD_HTML = r"""<!DOCTYPE html>
   $("tabItems").addEventListener("click", () => navigatePage("items"));
   $("tabReport").addEventListener("click", () => navigatePage("report"));
   $("tabStudy").addEventListener("click", () => navigatePage("study"));
+  if ($("tabCorpus")) $("tabCorpus").addEventListener("click", () => navigatePage("corpus"));
   $("goStudyFromReportBtn").addEventListener("click", () => navigatePage("study"));
   $("brandHomeLink").addEventListener("click", (e) => {
     e.preventDefault();
@@ -3814,12 +4283,17 @@ TRACER_DASHBOARD_HTML = r"""<!DOCTYPE html>
   // Dropzone & Global Drag-and-Drop
   const dropzone = $("dropzone");
   const fileInput = $("fileInput");
+  const corpusDropzone = $("corpusDropzone");
+  const corpusFileInput = $("corpusFileInput");
 
-  dropzone.addEventListener("click", () => fileInput.click());
+  dropzone.addEventListener("click", () => {
+    if (!corpusReady(state)) return;
+    fileInput.click();
+  });
   dropzone.addEventListener("keydown", (e) => {
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
-      fileInput.click();
+      if (corpusReady(state)) fileInput.click();
     }
   });
   fileInput.addEventListener("change", () => {
@@ -3828,6 +4302,97 @@ TRACER_DASHBOARD_HTML = r"""<!DOCTYPE html>
       fileInput.value = "";
     }
   });
+
+  // --- Corpus (textbook DB) upload ---
+  async function uploadCorpusFile(file) {
+    const params = new URLSearchParams();
+    const res = await fetch(`/api/corpus/upload?${params.toString()}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/pdf",
+        "X-File-Name": encodeURIComponent(file.name),
+      },
+      body: file,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `${file.name} 업로드 실패`);
+  }
+
+  async function uploadCorpusFiles(fileList) {
+    const files = Array.from(fileList || []).filter((f) => f.name.toLowerCase().endsWith(".pdf"));
+    if (!files.length) {
+      showError("PDF 파일만 업로드할 수 있습니다.");
+      return;
+    }
+    showError("");
+    try {
+      for (const f of files) {
+        await uploadCorpusFile(f);
+      }
+      showUploadModal = true;
+    } catch (err) {
+      showError("교재 업로드 실패: " + err.message);
+    }
+  }
+
+  async function resetCorpus() {
+    if (!confirm("교재 DB를 초기화할까요? 인덱싱된 교재와 벡터 DB가 모두 삭제됩니다.")) return;
+    showError("");
+    try {
+      const res = await fetch("/api/corpus/reset", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "초기화 실패");
+    } catch (err) {
+      showError("DB 초기화 실패: " + err.message);
+    }
+  }
+
+  if (corpusDropzone) {
+    corpusDropzone.addEventListener("click", () => corpusFileInput.click());
+    corpusDropzone.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        corpusFileInput.click();
+      }
+    });
+    corpusDropzone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      corpusDropzone.classList.add("dragover");
+    });
+    corpusDropzone.addEventListener("dragleave", (e) => {
+      e.stopPropagation();
+      corpusDropzone.classList.remove("dragover");
+    });
+    corpusDropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      corpusDropzone.classList.remove("dragover");
+      $("dragOverlay").classList.remove("visible");
+      const files = e.dataTransfer && e.dataTransfer.files;
+      if (files && files.length) uploadCorpusFiles(files);
+    });
+  }
+  if (corpusFileInput) {
+    corpusFileInput.addEventListener("change", () => {
+      if (corpusFileInput.files && corpusFileInput.files.length) {
+        uploadCorpusFiles(corpusFileInput.files);
+        corpusFileInput.value = "";
+      }
+    });
+  }
+  if ($("pickCorpusBtn")) {
+    $("pickCorpusBtn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      corpusFileInput.click();
+    });
+  }
+  if ($("resetCorpusBtn")) {
+    $("resetCorpusBtn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      resetCorpus();
+    });
+  }
 
   let dragDepth = 0;
   function canAcceptUpload() {
@@ -3853,9 +4418,34 @@ TRACER_DASHBOARD_HTML = r"""<!DOCTYPE html>
     e.preventDefault();
     dragDepth = 0;
     $("dragOverlay").classList.remove("visible");
-    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-    if (file) uploadPdfFile(file);
+    const files = (e.dataTransfer && e.dataTransfer.files) || [];
+    if (!files.length) return;
+    // Drop routing: DB가 비어 있으면 교재로, 준비되어 있으면 시험지로
+    if (!corpusReady(state)) {
+      uploadCorpusFiles(files);
+      return;
+    }
+    uploadPdfFile(files[0]);
   });
+
+  if ($("dragOverlay")) {
+    // 오버레이 문구를 현재 단계에 맞춰 보여준다
+    const setOverlayText = () => {
+      const box = $("dragOverlay").querySelector(".drag-overlay-box");
+      if (!box) return;
+      const h2 = box.querySelector("h2");
+      const p = box.querySelector("p");
+      if (!h2 || !p || !state) return;
+      if (!corpusReady(state)) {
+        h2.textContent = "부교재 PDF를 여기에 놓으세요";
+        p.textContent = "교재 DB가 구성된 후 시험지 PDF를 올릴 수 있습니다";
+      } else {
+        h2.textContent = "시험지 PDF를 여기에 놓으세요";
+        p.textContent = "드롭하면 즉시 문항 판독과 출처 분석, 총평 리포트 작성을 시작합니다";
+      }
+    };
+    setInterval(setOverlayText, 1500);
+  }
 
   window.addEventListener("ztd-ready", () => {
     if (state) applyState(state);
